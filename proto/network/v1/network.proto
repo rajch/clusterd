@@ -1,0 +1,113 @@
+syntax = "proto3";
+
+package clusterd.network.v1;
+
+option go_package = "github.com/rajch/clusterd/pkg/proto/network/v1;networkv1";
+
+import "google/protobuf/timestamp.proto";
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum NetworkState {
+  NETWORK_STATE_UNSPECIFIED = 0;
+  NETWORK_STATE_ACTIVE      = 1; // bridge up, DHCP/DNS running, NAT active
+  NETWORK_STATE_STOPPED     = 2; // state persisted, OS resources torn down
+  NETWORK_STATE_ERROR       = 3; // last operation failed; details in Network.error
+}
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_LINUX_KVM   = 1;
+  PLATFORM_WINDOWS_HV  = 2;
+  PLATFORM_VIRTUALBOX  = 3;
+}
+
+// ─── Core message types ───────────────────────────────────────────────────────
+
+// A lease assigned by the daemon's DHCP server.
+message DHCPLease {
+  string mac_address = 1; // client MAC
+  string ip_address  = 2; // assigned IPv4
+  string hostname    = 3; // as reported by client
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+// Full network record — returned by all RPCs.
+message Network {
+  string id             = 1; // library-generated, opaque, stable
+  string cluster_id     = 2; // caller-supplied; one cluster → one network
+  string cidr           = 3; // e.g. "10.100.1.0/24"
+  string gateway_ip     = 4; // always .1
+  string dhcp_start     = 5; // e.g. "10.100.1.3"
+  string dhcp_end       = 6; // e.g. "10.100.1.22"
+  string dns_ip         = 7; // daemon's DNS listener IP (usually gateway_ip)
+  string bridge_name    = 8; // OS-level bridge/switch name
+  Platform platform     = 9;
+  NetworkState state    = 10;
+  string error          = 11; // non-empty when state == ERROR
+  string dns_domain     = 12; // e.g. "cluster1.local"; empty = no per-cluster domain
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp updated_at = 14;
+  repeated DHCPLease leases = 15; // current leases; empty when stopped
+}
+
+// ─── Request / Response messages ─────────────────────────────────────────────
+
+message CreateNetworkRequest {
+  string cluster_id = 1; // required; idempotency key
+  Platform platform = 2; // required
+  // Optional: caller may suggest a /24 base (e.g. "10.100.5.0").
+  // If empty, daemon allocates the next available subnet.
+  string preferred_cidr = 3;
+  // Optional: e.g. "cluster1.local". If empty, daemon generates one from cluster_id.
+  string dns_domain     = 4;
+}
+
+message NetworkRequest {
+  string id = 1; // network ID
+}
+
+message DeleteNetworkRequest {
+  string id    = 1;
+  bool   force = 2; // delete even if state == ACTIVE (stops first)
+}
+
+message ListNetworksRequest {
+  // Optional filters; omit for all networks.
+  string cluster_id    = 1;
+  NetworkState state   = 2;
+  Platform platform    = 3;
+}
+
+message ListNetworksResponse {
+  repeated Network networks = 1;
+}
+
+message Empty {}
+
+// ─── Service ──────────────────────────────────────────────────────────────────
+
+service NetworkManager {
+  // Idempotent: returns existing network if cluster_id already has one.
+  rpc CreateNetwork(CreateNetworkRequest) returns (Network);
+
+  // Tears down OS resources; preserves SQLite record.
+  rpc StopNetwork(NetworkRequest) returns (Network);
+
+  // Reconciles SQLite state → OS (bridge, NAT, DHCP, DNS).
+  // Called automatically on daemon start for all known networks.
+  rpc StartNetwork(NetworkRequest) returns (Network);
+
+  // StopNetwork + delete from SQLite.
+  rpc DeleteNetwork(DeleteNetworkRequest) returns (Empty);
+
+  rpc GetNetwork(NetworkRequest) returns (Network);
+  rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);
+
+  // Returns current DHCP leases for a network.
+  rpc ListLeases(NetworkRequest) returns (ListLeasesResponse);
+}
+
+message ListLeasesResponse {
+  repeated DHCPLease leases = 1;
+}
