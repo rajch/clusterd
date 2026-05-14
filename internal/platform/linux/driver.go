@@ -88,7 +88,10 @@ func (d *Driver) CreateBridge(ctx context.Context, cfg platform.NetworkConfig) e
 func (d *Driver) DestroyBridge(ctx context.Context, cfg platform.NetworkConfig) error {
 	link, err := netlink.LinkByName(cfg.BridgeName)
 	if err != nil {
-		if errors.Is(err, unix.ENODEV) {
+		// netlink.LinkByName returns netlink.LinkNotFoundError for a missing
+		// interface, not unix.ENODEV. Handle both for safety.
+		var notFound netlink.LinkNotFoundError
+		if errors.As(err, &notFound) || errors.Is(err, unix.ENODEV) {
 			return nil // already gone
 		}
 		return fmt.Errorf("lookup bridge %s: %w", cfg.BridgeName, err)
@@ -100,11 +103,19 @@ func (d *Driver) DestroyBridge(ctx context.Context, cfg platform.NetworkConfig) 
 }
 
 // EnableNAT installs a masquerade rule for cfg.CIDR in the clusterd nftables table.
-// Idempotent: flushes and rewrites the chain so duplicate rules cannot accumulate.
+// Idempotent: any existing rule tagged with cfg.NetworkID is removed before the
+// new rule is added, so repeated calls never accumulate duplicate rules.
 func (d *Driver) EnableNAT(ctx context.Context, cfg platform.NetworkConfig) error {
 	conn := &nftables.Conn{}
 
 	table, chain := d.ensureTable(conn)
+
+	// Remove any pre-existing rule for this network before adding the new one.
+	// We need a separate Conn to read current rules; the write Conn's batch
+	// is not yet flushed so GetRules reflects actual kernel state.
+	if err := d.removeNATRules(cfg.NetworkID); err != nil {
+		return fmt.Errorf("remove stale NAT rules for %s: %w", cfg.NetworkID, err)
+	}
 
 	_, ipNet, err := net.ParseCIDR(cfg.CIDR)
 	if err != nil {
@@ -155,25 +166,7 @@ func (d *Driver) EnableNAT(ctx context.Context, cfg platform.NetworkConfig) erro
 
 // DisableNAT removes masquerade rules tagged with cfg.NetworkID.
 func (d *Driver) DisableNAT(ctx context.Context, cfg platform.NetworkConfig) error {
-	conn := &nftables.Conn{}
-
-	table := &nftables.Table{Name: nftTableName, Family: nftables.TableFamilyIPv4}
-	chain := &nftables.Chain{Name: nftChainName, Table: table}
-
-	rules, err := conn.GetRules(table, chain)
-	if err != nil {
-		// Table may not exist yet; treat as no-op.
-		return nil
-	}
-
-	for _, rule := range rules {
-		if string(rule.UserData) == cfg.NetworkID {
-			if err := conn.DelRule(rule); err != nil {
-				return fmt.Errorf("delete NAT rule for %s: %w", cfg.NetworkID, err)
-			}
-		}
-	}
-	return conn.Flush()
+	return d.removeNATRules(cfg.NetworkID)
 }
 
 // Reconcile re-applies bridge and NAT from stored config. Idempotent.
@@ -185,6 +178,33 @@ func (d *Driver) Reconcile(ctx context.Context, cfg platform.NetworkConfig) erro
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// removeNATRules deletes all nftables rules in the clusterd postrouting chain
+// that are tagged with networkID. No-op if the table or chain does not exist.
+func (d *Driver) removeNATRules(networkID string) error {
+	conn := &nftables.Conn{}
+	table := &nftables.Table{Name: nftTableName, Family: nftables.TableFamilyIPv4}
+	chain := &nftables.Chain{Name: nftChainName, Table: table}
+
+	rules, err := conn.GetRules(table, chain)
+	if err != nil {
+		// Table/chain not yet in kernel; nothing to remove.
+		return nil
+	}
+	changed := false
+	for _, rule := range rules {
+		if string(rule.UserData) == networkID {
+			if err := conn.DelRule(rule); err != nil {
+				return fmt.Errorf("delete NAT rule for %s: %w", networkID, err)
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return conn.Flush()
+}
 
 // ensureTable returns (or creates) the clusterd nftables table and postrouting chain.
 func (d *Driver) ensureTable(conn *nftables.Conn) (*nftables.Table, *nftables.Chain) {

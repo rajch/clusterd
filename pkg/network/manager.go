@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/google/uuid"
 
 	"github.com/rajch/clusterd/internal/platform"
+	"github.com/rajch/clusterd/pkg/dhcp"
 	"github.com/rajch/clusterd/pkg/state"
 )
 
@@ -42,11 +44,19 @@ type NetworkFilter = state.NetworkFilter
 type Manager struct {
 	store  state.Store
 	driver platform.NetworkDriver
+
+	// dhcpMu guards dhcpServers.
+	dhcpMu      sync.Mutex
+	dhcpServers map[string]*dhcp.Server // network ID → running DHCP server
 }
 
 // NewManager returns a Manager wired to the given store and platform driver.
 func NewManager(store state.Store, driver platform.NetworkDriver) *Manager {
-	return &Manager{store: store, driver: driver}
+	return &Manager{
+		store:       store,
+		driver:      driver,
+		dhcpServers: make(map[string]*dhcp.Server),
+	}
 }
 
 // CreateNetwork creates a new isolated network for the given cluster.
@@ -115,6 +125,7 @@ func (m *Manager) StartNetwork(ctx context.Context, id string) (*state.NetworkRe
 }
 
 // StopNetwork tears down OS-level resources while preserving persisted state.
+// DHCP leases are intentionally preserved so VMs receive the same IP on restart.
 func (m *Manager) StopNetwork(ctx context.Context, id string) (*state.NetworkRecord, error) {
 	rec, err := m.getRecord(ctx, id)
 	if err != nil {
@@ -127,6 +138,7 @@ func (m *Manager) StopNetwork(ctx context.Context, id string) (*state.NetworkRec
 }
 
 // DeleteNetwork stops and permanently removes a network.
+// DHCP leases are removed via ON DELETE CASCADE in the store schema.
 func (m *Manager) DeleteNetwork(ctx context.Context, id string, force bool) error {
 	rec, err := m.getRecord(ctx, id)
 	if err != nil {
@@ -178,6 +190,14 @@ func (m *Manager) ReconcileAll(ctx context.Context) error {
 			}
 			continue
 		}
+		if err := m.startDHCP(ctx, rec); err != nil {
+			slog.Error("dhcp start failed on reconcile", "network_id", rec.ID, "err", err)
+			_ = m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateError, err.Error())
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
 		_ = m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateActive, "")
 		slog.Info("network reconciled", "network_id", rec.ID, "cluster_id", rec.ClusterID)
 	}
@@ -191,10 +211,17 @@ func (m *Manager) startNetwork(ctx context.Context, rec *state.NetworkRecord) er
 		_ = m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateError, err.Error())
 		return fmt.Errorf("start network %s: %w", rec.ID, err)
 	}
+	if err := m.startDHCP(ctx, rec); err != nil {
+		_ = m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateError, err.Error())
+		return fmt.Errorf("start dhcp for network %s: %w", rec.ID, err)
+	}
 	return m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateActive, "")
 }
 
 func (m *Manager) stopNetwork(ctx context.Context, rec *state.NetworkRecord) error {
+	// Stop DHCP server first (no more leases handed out).
+	m.stopDHCP(rec.ID)
+
 	cfg := toPlatformConfig(rec)
 	if err := m.driver.DisableNAT(ctx, cfg); err != nil {
 		slog.Warn("disable NAT failed", "network_id", rec.ID, "err", err)
@@ -203,8 +230,50 @@ func (m *Manager) stopNetwork(ctx context.Context, rec *state.NetworkRecord) err
 		_ = m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateError, err.Error())
 		return fmt.Errorf("stop network %s: %w", rec.ID, err)
 	}
-	_ = m.store.DeleteLeases(ctx, rec.ID)
+	// Leases are intentionally NOT deleted here — they persist across
+	// stop/start cycles so VMs always receive the same IP for their MAC.
 	return m.store.UpdateNetworkState(ctx, rec.ID, state.NetworkStateStopped, "")
+}
+
+// startDHCP creates and starts a DHCP server for rec. If one is already
+// running for this network (e.g. double-reconcile), it is stopped first.
+func (m *Manager) startDHCP(ctx context.Context, rec *state.NetworkRecord) error {
+	m.stopDHCP(rec.ID) // stop any previous instance
+
+	srv, err := dhcp.New(dhcp.Config{
+		NetworkID: rec.ID,
+		IfaceName: rec.BridgeName,
+		Subnet:    rec.CIDR,
+		GatewayIP: rec.GatewayIP,
+		DHCPStart: rec.DHCPStart,
+		DHCPEnd:   rec.DHCPEnd,
+		DNSDomain: rec.DNSDomain,
+	}, m.store)
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(ctx); err != nil {
+		return err
+	}
+
+	m.dhcpMu.Lock()
+	m.dhcpServers[rec.ID] = srv
+	m.dhcpMu.Unlock()
+	return nil
+}
+
+// stopDHCP stops and removes the DHCP server for networkID. No-op if none running.
+func (m *Manager) stopDHCP(networkID string) {
+	m.dhcpMu.Lock()
+	srv, ok := m.dhcpServers[networkID]
+	if ok {
+		delete(m.dhcpServers, networkID)
+	}
+	m.dhcpMu.Unlock()
+
+	if ok {
+		srv.Stop()
+	}
 }
 
 func (m *Manager) getRecord(ctx context.Context, id string) (*state.NetworkRecord, error) {
